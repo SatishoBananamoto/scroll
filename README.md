@@ -15,6 +15,9 @@ scroll init
 # Extract knowledge from last 20 commits
 scroll ingest -n 20 -p my-project
 
+# Preview an ingest without API calls — counts, batches, rough cost estimate
+scroll ingest --dry-run
+
 # Deposit into engram knowledge base
 scroll deposit -p my-project
 

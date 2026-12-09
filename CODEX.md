@@ -93,7 +93,7 @@ _LLM extraction hallucinations go undetected. The core value proposition is unve
 
 _Usability and quality improvements from REVIEW.md._
 
-- [ ] Add `--dry-run` to ingestion — show what would be processed + estimated cost
+- [x] Add `--dry-run` to ingestion — show what would be processed + estimated cost (2026-12-09)
 - [ ] Add synonym expansion to relevance scoring — 20-line map, big impact
 - [ ] Pin model version in extractor.py — model update could silently change quality
 - [ ] Continue

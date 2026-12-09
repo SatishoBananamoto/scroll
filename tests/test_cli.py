@@ -211,6 +211,132 @@ def test_ingest_skips_unverified_source_refs(mock_extract):
     assert not any((repo / ".scroll" / "entries").glob("*.md"))
 
 
+@patch("scroll.cli.extract_knowledge", side_effect=_mock_extract)
+def test_ingest_dry_run_previews_without_extracting(mock_extract):
+    repo = _make_repo(3)
+    runner = CliRunner()
+    runner.invoke(cli, ["-r", str(repo), "init"])
+
+    result = runner.invoke(cli, ["-r", str(repo), "ingest", "--dry-run"])
+
+    assert result.exit_code == 0
+    assert "DRY RUN" in result.output
+    assert "New commits: 3" in result.output
+    assert "New PRs: 0" in result.output
+    assert "New issues: 0" in result.output
+    assert "Extraction batches: 1 (commits: 1, PRs: 0, issues: 0)" in result.output
+    assert "Estimated input tokens" in result.output
+    assert "Estimated input cost" in result.output
+    assert "approximate" in result.output.lower()
+
+    match = re.search(r"Estimated input tokens: ~([\d,]+)", result.output)
+    assert match and int(match.group(1).replace(",", "")) > 0
+
+    # No API call made, nothing written
+    mock_extract.assert_not_called()
+    assert not any((repo / ".scroll" / "entries").glob("*.md"))
+    assert not (repo / ".scroll" / "state.json").exists()
+
+
+@patch("scroll.cli.extract_knowledge", side_effect=_mock_extract)
+def test_ingest_dry_run_respects_incremental_state(mock_extract):
+    repo = _make_repo(3)
+    runner = CliRunner()
+    runner.invoke(cli, ["-r", str(repo), "init"])
+
+    # Real ingest processes everything and records state
+    runner.invoke(cli, ["-r", str(repo), "ingest"])
+    mock_extract.reset_mock()
+
+    entries_before = sorted(p.name for p in (repo / ".scroll" / "entries").glob("*.md"))
+    state_before = (repo / ".scroll" / "state.json").read_text(encoding="utf-8")
+
+    result = runner.invoke(cli, ["-r", str(repo), "ingest", "--dry-run"])
+
+    assert result.exit_code == 0
+    assert "Incremental mode" in result.output
+    assert "New commits: 0" in result.output
+    assert "Nothing new would be processed." in result.output
+    mock_extract.assert_not_called()
+
+    # State and entries untouched by the dry run
+    entries_after = sorted(p.name for p in (repo / ".scroll" / "entries").glob("*.md"))
+    state_after = (repo / ".scroll" / "state.json").read_text(encoding="utf-8")
+    assert entries_after == entries_before
+    assert state_after == state_before
+
+    # --full ignores state, same as a normal run, still without writing
+    result_full = runner.invoke(cli, ["-r", str(repo), "ingest", "--dry-run", "--full"])
+    assert result_full.exit_code == 0
+    assert "New commits: 3" in result_full.output
+    assert state_before == (repo / ".scroll" / "state.json").read_text(encoding="utf-8")
+
+
+@patch("scroll.cli.extract_knowledge", side_effect=_mock_extract)
+def test_ingest_dry_run_counts_pr_and_issue_batches(mock_extract):
+    from scroll.github_reader import PullRequest, Issue
+
+    repo = _make_repo(2)
+    runner = CliRunner()
+    runner.invoke(cli, ["-r", str(repo), "init"])
+
+    prs = [
+        PullRequest(number=n, title=f"PR {n}", body=f"Body of PR {n}", author="dev",
+                    created_at="2026-01-01", merged_at="2026-01-02")
+        for n in range(1, 4)
+    ]
+    issues = [
+        Issue(number=n, title=f"Issue {n}", body=f"Body of issue {n}", author="dev",
+              created_at="2026-01-01")
+        for n in range(1, 4)
+    ]
+
+    with patch("scroll.github_reader.check_gh_available", return_value=(True, "ok")), \
+         patch("scroll.github_reader.read_pull_requests", return_value=prs), \
+         patch("scroll.github_reader.read_issues", return_value=issues):
+        result = runner.invoke(
+            cli, ["-r", str(repo), "ingest", "--dry-run", "--github", "-b", "10"],
+        )
+
+    assert result.exit_code == 0
+    assert "New commits: 2" in result.output
+    assert "New PRs: 3" in result.output
+    assert "New issues: 3" in result.output
+    # batch_size // 5 = 2 per PR/issue batch -> 3 items make 2 batches each
+    assert "Extraction batches: 5 (commits: 1, PRs: 2, issues: 2)" in result.output
+    mock_extract.assert_not_called()
+    assert not any((repo / ".scroll" / "entries").glob("*.md"))
+    assert not (repo / ".scroll" / "state.json").exists()
+
+
+@patch("scroll.cli.extract_knowledge", side_effect=_mock_extract)
+def test_ingest_dry_run_github_only_skips_commits(mock_extract):
+    repo = _make_repo(3)
+    runner = CliRunner()
+    runner.invoke(cli, ["-r", str(repo), "init"])
+
+    with patch("scroll.github_reader.check_gh_available", return_value=(True, "ok")), \
+         patch("scroll.github_reader.read_pull_requests", return_value=[]), \
+         patch("scroll.github_reader.read_issues", return_value=[]):
+        result = runner.invoke(cli, ["-r", str(repo), "ingest", "--dry-run", "--github-only"])
+
+    assert result.exit_code == 0
+    assert "Reading git history" not in result.output
+    assert "New commits: 0" in result.output
+    assert "New PRs: 0" in result.output
+    assert "Extraction batches: 0" in result.output
+    mock_extract.assert_not_called()
+    assert not (repo / ".scroll" / "state.json").exists()
+
+
+def test_ingest_dry_run_requires_init():
+    repo = _make_repo(1)
+    runner = CliRunner()
+    result = runner.invoke(cli, ["-r", str(repo), "ingest", "--dry-run"])
+    assert result.exit_code == 1
+    assert "Not initialized" in result.output
+
+
 def test_deposit_cli_reports_quality_gate_without_mislabeling(tmp_path):
     repo = tmp_path / "repo"
     repo.mkdir()
