@@ -1,18 +1,26 @@
 """scroll CLI — Institutional memory, extracted from the work itself."""
 
+import json
 import sys
 from pathlib import Path
 
 import click
 
 from scroll.git_reader import read_git_log, format_commits_for_extraction
-from scroll.extractor import extract_knowledge
+from scroll.extractor import extract_knowledge, EXTRACTION_TOOL, SYSTEM_PROMPT
 from scroll.store import save_entries, load_entries
-from scroll.state import get_last_commit, get_processed_commits, update_state
+from scroll.state import (
+    get_last_commit, get_processed_commits, update_state,
+    get_processed_prs, get_processed_issues,
+)
 from scroll.query import search, filter_by_type, filter_by_tag
 from scroll.verification import verify_extractions
 
 SCROLL_DIR = ".scroll"
+
+# Rough input pricing ($ per million tokens) for --dry-run cost estimates.
+# Approximate Sonnet-class pricing; update when models or prices change.
+APPROX_INPUT_PRICE_PER_MTOK = 3.0
 
 
 @click.group()
@@ -46,8 +54,10 @@ def init(ctx):
 @click.option("--github-only", is_flag=True, help="Only ingest from GitHub (skip git commits)")
 @click.option("--max-prs", default=50, help="Max PRs to analyze")
 @click.option("--max-issues", default=50, help="Max issues to analyze")
+@click.option("--dry-run", is_flag=True,
+              help="Preview what would be processed and estimate cost (no API calls, nothing saved)")
 @click.pass_context
-def ingest(ctx, max_commits, batch_size, project, model, full, github, github_only, max_prs, max_issues):
+def ingest(ctx, max_commits, batch_size, project, model, full, github, github_only, max_prs, max_issues, dry_run):
     """Read git history (and optionally GitHub PRs/issues) and extract knowledge."""
     repo = ctx.obj["repo"]
     scroll_dir = ctx.obj["scroll_dir"]
@@ -55,6 +65,13 @@ def ingest(ctx, max_commits, batch_size, project, model, full, github, github_on
     if not scroll_dir.exists():
         click.echo("Not initialized. Run 'scroll init' first.")
         sys.exit(1)
+
+    if dry_run:
+        _dry_run_ingest(
+            repo, scroll_dir, github, github_only,
+            max_commits, max_prs, max_issues, full, batch_size,
+        )
+        return
 
     if not project:
         project = repo.name
@@ -99,10 +116,8 @@ def ingest(ctx, max_commits, batch_size, project, model, full, github, github_on
         click.echo("No knowledge extracted.")
 
 
-def _ingest_commits(repo, scroll_dir, existing, project, model, max_commits, batch_size, full):
-    """Ingest from git commit history. Returns (saved, invalid, duplicate, saved_entries)."""
-    from scroll.state import get_last_commit, get_processed_commits, update_state
-
+def _collect_new_commits(repo, scroll_dir, max_commits, full):
+    """Read git history and drop already-processed commits. Shared by ingest and --dry-run."""
     since_commit = None
     if not full:
         since_commit = get_last_commit(scroll_dir)
@@ -120,17 +135,29 @@ def _ingest_commits(repo, scroll_dir, existing, project, model, max_commits, bat
             click.echo(f"Skipped {before - len(commits)} already-processed commits.")
 
     click.echo(f"Found {len(commits)} new commits.")
+    return commits
+
+
+def _extraction_batches(items, batch_size, formatter):
+    """Split items into extraction batches. Returns list of (batch_items, formatted_text)."""
+    batches = []
+    for i in range(0, len(items), batch_size):
+        batch = items[i:i + batch_size]
+        batches.append((batch, formatter(batch)))
+    return batches
+
+
+def _ingest_commits(repo, scroll_dir, existing, project, model, max_commits, batch_size, full):
+    """Ingest from git commit history. Returns (saved, invalid, duplicate, saved_entries)."""
+    from scroll.state import update_state
+
+    commits = _collect_new_commits(repo, scroll_dir, max_commits, full)
 
     if not commits:
         click.echo("Nothing new to process from git.")
         return 0, 0, 0, []
 
-    batches = []
-    batch_commits = []
-    for i in range(0, len(commits), batch_size):
-        batch = commits[i:i + batch_size]
-        batches.append(format_commits_for_extraction(batch))
-        batch_commits.append(batch)
+    batches = _extraction_batches(commits, batch_size, format_commits_for_extraction)
 
     click.echo(f"Extracting knowledge from {len(batches)} commit batch(es)...")
 
@@ -139,7 +166,7 @@ def _ingest_commits(repo, scroll_dir, existing, project, model, max_commits, bat
     total_duplicate = 0
     all_saved = []
 
-    for i, batch_text in enumerate(batches):
+    for i, (batch_commits, batch_text) in enumerate(batches):
         click.echo(f"  Batch {i + 1}/{len(batches)}...")
 
         try:
@@ -165,34 +192,15 @@ def _ingest_commits(repo, scroll_dir, existing, project, model, max_commits, bat
         if duplicate:
             click.echo(f"    -> {len(duplicate)} skipped (duplicate)")
 
-        batch_hashes = [c.hash for c in batch_commits[i]]
-        last_successful_commit = batch_commits[i][0].hash
-        update_state(scroll_dir, batch_hashes, last_successful_commit)
+        update_state(scroll_dir, [c.hash for c in batch_commits], batch_commits[0].hash)
 
     return total_saved, total_invalid, total_duplicate, all_saved
 
 
-def _ingest_github(repo, scroll_dir, existing, project, model, max_prs, max_issues, full, batch_size):
-    """Ingest from GitHub PRs and issues. Returns (saved, invalid, duplicate)."""
-    from scroll.github_reader import (
-        check_gh_available, read_pull_requests, read_issues,
-        format_prs_for_extraction, format_issues_for_extraction,
-    )
-    from scroll.state import (
-        get_processed_prs, get_processed_issues,
-        update_state_prs, update_state_issues,
-    )
+def _collect_new_prs(repo, scroll_dir, max_prs, full):
+    """Read GitHub PRs and drop already-processed ones. Shared by ingest and --dry-run."""
+    from scroll.github_reader import read_pull_requests
 
-    ok, msg = check_gh_available(repo)
-    if not ok:
-        click.echo(f"GitHub: {msg}")
-        return 0, 0, 0
-
-    total_saved = 0
-    total_invalid = 0
-    total_duplicate = 0
-
-    # --- PRs ---
     click.echo(f"Reading GitHub PRs ({max_prs} max)...")
     prs = read_pull_requests(repo, max_prs)
 
@@ -204,14 +212,51 @@ def _ingest_github(repo, scroll_dir, existing, project, model, max_prs, max_issu
             click.echo(f"Skipped {before - len(prs)} already-processed PRs.")
 
     click.echo(f"Found {len(prs)} new PRs.")
+    return prs
+
+
+def _collect_new_issues(repo, scroll_dir, max_issues, full):
+    """Read GitHub issues and drop already-processed ones. Shared by ingest and --dry-run."""
+    from scroll.github_reader import read_issues
+
+    click.echo(f"Reading GitHub issues ({max_issues} max)...")
+    issues = read_issues(repo, max_issues)
+
+    if not full:
+        processed_issues = get_processed_issues(scroll_dir)
+        before = len(issues)
+        issues = [i for i in issues if i.number not in processed_issues]
+        if before != len(issues):
+            click.echo(f"Skipped {before - len(issues)} already-processed issues.")
+
+    click.echo(f"Found {len(issues)} new issues.")
+    return issues
+
+
+def _ingest_github(repo, scroll_dir, existing, project, model, max_prs, max_issues, full, batch_size):
+    """Ingest from GitHub PRs and issues. Returns (saved, invalid, duplicate)."""
+    from scroll.github_reader import (
+        check_gh_available, format_prs_for_extraction, format_issues_for_extraction,
+    )
+    from scroll.state import update_state_prs, update_state_issues
+
+    ok, msg = check_gh_available(repo)
+    if not ok:
+        click.echo(f"GitHub: {msg}")
+        return 0, 0, 0
+
+    total_saved = 0
+    total_invalid = 0
+    total_duplicate = 0
+
+    # --- PRs ---
+    prs = _collect_new_prs(repo, scroll_dir, max_prs, full)
 
     if prs:
         # Batch PRs (fewer per batch since they're larger)
-        pr_batch_size = max(1, batch_size // 5)
-        for i in range(0, len(prs), pr_batch_size):
-            batch = prs[i:i + pr_batch_size]
-            batch_text = format_prs_for_extraction(batch)
-            click.echo(f"  PR batch {i // pr_batch_size + 1}...")
+        pr_batches = _extraction_batches(prs, max(1, batch_size // 5), format_prs_for_extraction)
+        for i, (batch, batch_text) in enumerate(pr_batches):
+            click.echo(f"  PR batch {i + 1}...")
 
             try:
                 entries = extract_knowledge(batch_text, model=model)
@@ -235,24 +280,12 @@ def _ingest_github(repo, scroll_dir, existing, project, model, max_prs, max_issu
             update_state_prs(scroll_dir, [pr.number for pr in batch])
 
     # --- Issues ---
-    click.echo(f"Reading GitHub issues ({max_issues} max)...")
-    issues = read_issues(repo, max_issues)
-
-    if not full:
-        processed_issues = get_processed_issues(scroll_dir)
-        before = len(issues)
-        issues = [i for i in issues if i.number not in processed_issues]
-        if before != len(issues):
-            click.echo(f"Skipped {before - len(issues)} already-processed issues.")
-
-    click.echo(f"Found {len(issues)} new issues.")
+    issues = _collect_new_issues(repo, scroll_dir, max_issues, full)
 
     if issues:
-        issue_batch_size = max(1, batch_size // 5)
-        for i in range(0, len(issues), issue_batch_size):
-            batch = issues[i:i + issue_batch_size]
-            batch_text = format_issues_for_extraction(batch)
-            click.echo(f"  Issue batch {i // issue_batch_size + 1}...")
+        issue_batches = _extraction_batches(issues, max(1, batch_size // 5), format_issues_for_extraction)
+        for i, (batch, batch_text) in enumerate(issue_batches):
+            click.echo(f"  Issue batch {i + 1}...")
 
             try:
                 entries = extract_knowledge(batch_text, model=model)
@@ -276,6 +309,87 @@ def _ingest_github(repo, scroll_dir, existing, project, model, max_prs, max_issu
             update_state_issues(scroll_dir, [iss.number for iss in batch])
 
     return total_saved, total_invalid, total_duplicate
+
+
+def _estimate_input_tokens(batch_texts):
+    """Approximate input tokens for one extraction call per batch text.
+
+    Rule of thumb: chars / 4, plus the system prompt and tool schema sent
+    with every call. This is a rough estimate, not an exact count.
+    """
+    overhead_chars = len(SYSTEM_PROMPT) + len(json.dumps(EXTRACTION_TOOL))
+    chars = sum(len(text) for text in batch_texts) + overhead_chars * len(batch_texts)
+    return chars // 4
+
+
+def _dry_run_ingest(repo, scroll_dir, github, github_only, max_commits, max_prs, max_issues, full, batch_size):
+    """Preview an ingest run: what would be processed and the approximate cost.
+
+    Collects new commits/PRs/issues with the same incremental filtering as a
+    normal run, but makes no API calls, saves no entries, and leaves .scroll
+    state untouched.
+    """
+    batch_texts = []
+    new_commits = 0
+    new_prs = 0
+    new_issues = 0
+    commit_batches = 0
+    pr_batches = 0
+    issue_batches = 0
+
+    # Same collection and incremental filtering as a normal run
+    if not github_only:
+        commits = _collect_new_commits(repo, scroll_dir, max_commits, full)
+        if not commits:
+            click.echo("Nothing new to process from git.")
+        new_commits = len(commits)
+        batches = _extraction_batches(commits, batch_size, format_commits_for_extraction)
+        commit_batches = len(batches)
+        batch_texts.extend(text for _, text in batches)
+
+    if github or github_only:
+        from scroll.github_reader import (
+            check_gh_available, format_prs_for_extraction, format_issues_for_extraction,
+        )
+
+        ok, msg = check_gh_available(repo)
+        if not ok:
+            click.echo(f"GitHub: {msg}")
+        else:
+            prs = _collect_new_prs(repo, scroll_dir, max_prs, full)
+            issues = _collect_new_issues(repo, scroll_dir, max_issues, full)
+
+            # Same rule as a normal run: PRs/issues are larger, so batch_size // 5 per batch
+            gh_batch_size = max(1, batch_size // 5)
+            prs_batches = _extraction_batches(prs, gh_batch_size, format_prs_for_extraction)
+            issues_batches = _extraction_batches(issues, gh_batch_size, format_issues_for_extraction)
+
+            new_prs = len(prs)
+            new_issues = len(issues)
+            pr_batches = len(prs_batches)
+            issue_batches = len(issues_batches)
+            batch_texts.extend(text for _, text in prs_batches)
+            batch_texts.extend(text for _, text in issues_batches)
+
+    total_batches = commit_batches + pr_batches + issue_batches
+    est_tokens = _estimate_input_tokens(batch_texts)
+    est_cost = est_tokens / 1_000_000 * APPROX_INPUT_PRICE_PER_MTOK
+
+    click.echo()
+    click.echo("DRY RUN — no API calls made, nothing saved, state unchanged.")
+    click.echo()
+    click.echo("Would process:")
+    click.echo(f"  New commits: {new_commits}")
+    click.echo(f"  New PRs: {new_prs}")
+    click.echo(f"  New issues: {new_issues}")
+    click.echo(f"  Extraction batches: {total_batches} "
+               f"(commits: {commit_batches}, PRs: {pr_batches}, issues: {issue_batches})")
+    click.echo(f"  Estimated input tokens: ~{est_tokens:,} "
+               f"(approximate: chars/4 + system prompt + tool schema per batch)")
+    click.echo(f"  Estimated input cost: ~${est_cost:.4f} "
+               f"(approximate; input tokens only, at ${APPROX_INPUT_PRICE_PER_MTOK:.2f}/MTok)")
+    if not total_batches:
+        click.echo("Nothing new would be processed.")
 
 
 def _verify_extracted_entries(entries: list[dict], batch_text: str) -> tuple[list[dict], int]:
